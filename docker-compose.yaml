@@ -8,6 +8,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
     volumes:
       - pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U reg -d reg"]
       interval: 3s
@@ -19,6 +21,8 @@ services:
     restart: unless-stopped
     volumes:
       - ollama:/root/.ollama
+    networks:
+      - internal
     healthcheck:
       test: ["CMD", "ollama", "list"]
       interval: 5s
@@ -31,6 +35,8 @@ services:
     environment:
       OLLAMA_HOST: http://ollama:11434
     command: ["pull", "${ANSWER_MODEL:-qwen3.5:4b}"]
+    networks:
+      - internal
     depends_on:
       ollama:
         condition: service_healthy
@@ -46,6 +52,8 @@ services:
       ANSWER_MODEL: ${ANSWER_MODEL:-qwen3.5:4b}
       EMBED_MODEL: ${EMBED_MODEL:-}
       TAG_MODEL: ${TAG_MODEL:-}
+    networks:
+      - internal
     depends_on:
       ollama-pull:
         condition: service_completed_successfully
@@ -57,6 +65,7 @@ services:
 
   api:
     image: api:v0.3
+    container_name: reg-api
     build:
       context: .
       dockerfile: ./controller/Dockerfile
@@ -68,19 +77,25 @@ services:
       MATCH_MIN: ${MATCH_MIN:-0.55}
       MATCH_MARGIN: ${MATCH_MARGIN:-0.09}
       AUDIT_DAYS: ${AUDIT_DAYS:-90}
+    networks:
+      - internal
+      - proxy
     depends_on:
       postgres:
         condition: service_healthy
       ml:
         condition: service_healthy
-    ports:
-      - "127.0.0.1:${PORT:-8000}:8080"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/openapi.yml', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 90s
+
+networks:
+  internal:
+  proxy:
+    external: true
 
 volumes:
   pgdata:
