@@ -1,0 +1,87 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: reg
+      POSTGRES_USER: reg
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reg -d reg"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    restart: "no"
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    command: ["pull", "${ANSWER_MODEL:-qwen3.5:4b}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  ml:
+    image: ml:v0.3
+    build:
+      context: .
+      dockerfile: ./neural/Dockerfile
+    restart: unless-stopped
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      ANSWER_MODEL: ${ANSWER_MODEL:-qwen3.5:4b}
+      EMBED_MODEL: ${EMBED_MODEL:-}
+      TAG_MODEL: ${TAG_MODEL:-}
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('localhost',8080),2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    image: api:v0.3
+    build:
+      context: .
+      dockerfile: ./controller/Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://reg:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres/reg
+      NEURAL_URL: http://ml:8080
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
+      MATCH_MIN: ${MATCH_MIN:-0.55}
+      MATCH_MARGIN: ${MATCH_MARGIN:-0.09}
+      AUDIT_DAYS: ${AUDIT_DAYS:-90}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ml:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PORT:-8000}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/openapi.yml', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 90s
+
+volumes:
+  pgdata:
+  ollama:

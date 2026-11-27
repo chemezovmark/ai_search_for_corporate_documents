@@ -1,0 +1,16 @@
+*
+!controller/
+!controller/*.py
+!controller/requirements.txt
+!knowledge/
+!knowledge/*.py
+!neural/
+!neural/*.py
+!neural/requirements.txt
+!web/
+!web/*.js
+!web/*.html
+!web/*.css
+!manage.py
+!openapi.yml
+!*.docx
