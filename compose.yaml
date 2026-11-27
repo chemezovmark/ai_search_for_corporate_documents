@@ -1,0 +1,55 @@
+x-controller: &controller
+  build:
+    context: .
+    target: controller
+  environment: &env
+    DATABASE_URL: postgresql://reg:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db/reg
+    NEURAL_URL: http://neural:8100
+    MATCH_MIN: ${MATCH_MIN:-0.55}
+    MATCH_MARGIN: ${MATCH_MARGIN:-0.09}
+    AUDIT_DAYS: ${AUDIT_DAYS:-90}
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: reg
+      POSTGRES_USER: reg
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U reg"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  neural:
+    build:
+      context: .
+      target: inference
+    environment:
+      OLLAMA_URL: ${OLLAMA_URL:-}
+      EMBED_MODEL: ${EMBED_MODEL:-}
+      ANSWER_MODEL: ${ANSWER_MODEL:-}
+      TAG_MODEL: ${TAG_MODEL:-}
+    healthcheck:
+      test: ["CMD","python","-c","import socket; socket.create_connection(('localhost',8100),2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  init:
+    <<: *controller
+    environment:
+      <<: *env
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD}
+    depends_on:
+      db: {condition: service_healthy}
+      neural: {condition: service_healthy}
+    command: ["python","manage.py","init"]
+  web:
+    <<: *controller
+    depends_on:
+      init: {condition: service_completed_successfully}
+    ports:
+      - "127.0.0.1:${PORT:-8000}:8000"
+volumes:
+  pgdata:

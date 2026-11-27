@@ -1,0 +1,26 @@
+# Local CPU inference profile. First launch downloads the selected model from the Ollama registry.
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - models:/root/.ollama
+    healthcheck:
+      test: ["CMD","ollama","list"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+  pull-model:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    command: ["pull", "${ANSWER_MODEL:-qwen3.5:4b}"]
+    depends_on:
+      ollama: {condition: service_healthy}
+  neural:
+    environment:
+      OLLAMA_URL: http://ollama:11434
+      ANSWER_MODEL: ${ANSWER_MODEL:-qwen3.5:4b}
+    depends_on:
+      pull-model: {condition: service_completed_successfully}
+volumes:
+  models:
