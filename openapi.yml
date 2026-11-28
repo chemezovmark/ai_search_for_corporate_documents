@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ИИКузница · Регламенты",
-    "version": "0.3.0"
+    "version": "0.5.0"
   },
   "servers": [
     {
@@ -588,14 +588,37 @@
         "summary": "Документы",
         "responses": {
           "200": {
-            "description": "Успешно",
+            "description": "Без параметров — список. С q или offset — страница до восьми документов.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/Document"
-                  }
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Document"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Document"
+                          },
+                          "maxItems": 8
+                        },
+                        "more": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "items",
+                        "more"
+                      ]
+                    }
+                  ]
                 }
               }
             }
@@ -615,7 +638,25 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "schema": {
+              "type": "string",
+              "maxLength": 240
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ]
       },
       "post": {
         "summary": "Индексировать документ",
@@ -1348,6 +1389,251 @@
           }
         }
       }
+    },
+    "/searches": {
+      "post": {
+        "summary": "Поставить поиск или уточнение в общую очередь",
+        "responses": {
+          "202": {
+            "description": "Состояние запроса",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса, доступа, состояния или зависимости",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/searches/{id}": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "summary": "Состояние своего поиска",
+        "responses": {
+          "200": {
+            "description": "Успешно",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса, доступа, состояния или зависимости",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Отменить свой ожидающий или выполняющийся поиск",
+        "responses": {
+          "200": {
+            "description": "Успешно",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса, доступа, состояния или зависимости",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/catalog": {
+      "get": {
+        "summary": "Подсказки по названиям индексированных документов",
+        "responses": {
+          "200": {
+            "description": "Успешно",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "name": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "name"
+                        ]
+                      },
+                      "maxItems": 8
+                    },
+                    "more": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "items",
+                    "more"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса, доступа, состояния или зависимости",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "schema": {
+              "type": "string",
+              "maxLength": 240
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ]
+      }
+    },
+    "/tickets/{id}/similar": {
+      "get": {
+        "summary": "Предложить службе качества похожие обращения для общего ответа",
+        "responses": {
+          "200": {
+            "description": "Успешно",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "question": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка запроса, доступа, состояния или зависимости",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1618,6 +1904,10 @@
         "properties": {
           "question": {
             "type": "string"
+          },
+          "doc": {
+            "type": "string",
+            "description": "Искать в выбранном индексированном документе"
           }
         },
         "required": [
@@ -1694,6 +1984,19 @@
                 "enum": [
                   "approve"
                 ]
+              },
+              "aliases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "related": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 12
               }
             },
             "required": [
@@ -1827,6 +2130,12 @@
           },
           "ref": {
             "type": "string"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -1844,6 +2153,12 @@
           },
           "quality": {
             "type": "string"
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
@@ -1908,6 +2223,99 @@
             "type": "integer"
           }
         }
+      },
+      "SearchRequest": {
+        "type": "object",
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "doc": {
+            "type": "string",
+            "description": "Искать в выбранном индексированном документе"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{32}$",
+            "description": "Повторная отправка с этим ключом возвращает тот же поиск"
+          },
+          "ticket": {
+            "type": "string"
+          },
+          "choice": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "question"
+            ],
+            "not": {
+              "required": [
+                "ticket"
+              ]
+            }
+          },
+          {
+            "required": [
+              "ticket",
+              "choice"
+            ]
+          },
+          {
+            "required": [
+              "ticket",
+              "text"
+            ],
+            "not": {
+              "required": [
+                "choice"
+              ]
+            }
+          }
+        ]
+      },
+      "SearchStatus": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "done",
+              "cancelled",
+              "failed"
+            ]
+          },
+          "position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Позиция среди ожидающих, начиная с 1"
+          },
+          "ticket": {
+            "$ref": "#/components/schemas/Ticket"
+          },
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "position"
+        ]
       }
     }
   }

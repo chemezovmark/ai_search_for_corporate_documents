@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+from neural.model_io import model_json
 from urllib.request import Request, urlopen
 
 
@@ -12,8 +13,7 @@ def generate(instruction, facts):
                "prompt": json.dumps(facts, ensure_ascii=False), "format": "json",
                "stream": False, "options": {"temperature": 0,"num_ctx":8192,"num_predict":1600}}
     req = Request(url, json.dumps(payload).encode(), {"Content-Type":"application/json"})
-    with urlopen(req,timeout=90) as response:
-        return json.loads(json.load(response)["response"])
+    return json.loads(model_json(req, 90, urlopen)["response"])
 
 
 def write_answer(question, quote):

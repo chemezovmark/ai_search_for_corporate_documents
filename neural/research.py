@@ -4,7 +4,7 @@ import os
 import re
 from collections import Counter
 from neural.answer import generate
-from neural.retrieval import PassageIndex, tokens
+from neural.retrieval import ClauseContext, PassageIndex, tokens
 from neural.search import vector
 
 
@@ -80,8 +80,19 @@ def research(question,filtered,rows):
                 covered.add(p["doc"])
                 if len(selected)==5:
                     break
+        # Keep high-ranked evidence across documents, then reserve three slots
+        # for context. Every neighbor has its own verifiable citation.
         used={p["id"] for p in selected}
-        selected.extend(p for p in ordered if p["id"] not in used)
+        ranked=selected+[p for p in ordered if p["id"] not in used]
+        selected=ranked[:7]
+        used={p["id"] for p in selected}
+        context=ClauseContext(rows)
+        for anchor in ordered[:3]:
+            for neighbor in context.neighbors(anchor,(1,-1,2)):
+                if neighbor["id"] not in used and len(selected)<10:
+                    selected.append(neighbor)
+                    used.add(neighbor["id"])
+        selected.extend(p for p in ranked[7:] if p["id"] not in used)
         focus=set(tokens(" ".join(queries)))
         packets=[{"key":str(i+1),"id":p["id"],"document":p["name"],"section":p["heading"],
                   "ref":p["ref"],"passage":passage_window(p["quote"],focus)} for i,p in enumerate(selected[:10])]

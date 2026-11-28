@@ -18,6 +18,9 @@ SCHEMA = [
     "parts (id TEXT PRIMARY KEY, doc TEXT REFERENCES docs(id) ON DELETE CASCADE, ordinal INTEGER, ref TEXT, heading TEXT, quote TEXT, tags TEXT, vector TEXT)",
     "tickets (id TEXT PRIMARY KEY, uid TEXT REFERENCES users(id), question TEXT, state TEXT, messages TEXT, choices TEXT, rating TEXT, updated BIGINT)",
     "faq (id TEXT PRIMARY KEY, question TEXT UNIQUE NOT NULL, answer TEXT, doc TEXT REFERENCES docs(id) ON DELETE CASCADE, part TEXT REFERENCES parts(id) ON DELETE CASCADE, quality TEXT)",
+    "faq_phrases (question TEXT PRIMARY KEY, faq TEXT NOT NULL REFERENCES faq(id) ON DELETE CASCADE)",
+    """searches (id TEXT PRIMARY KEY, seq BIGINT UNIQUE NOT NULL, uid TEXT NOT NULL REFERENCES users(id),
+       state TEXT NOT NULL, payload TEXT NOT NULL, result TEXT, attempt TEXT, touched BIGINT NOT NULL)""",
     "audit (id TEXT PRIMARY KEY, uid TEXT, action TEXT, target TEXT, ts BIGINT)"
 ]
 
@@ -31,17 +34,19 @@ def digest(s):
 
 
 class Store:
-    def __init__(self):
+    def __init__(self, repeatable=True):
         self.pg = bool(os.getenv("DATABASE_URL"))
         if self.pg:
             import psycopg
             from psycopg.rows import dict_row
             self.conn = psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row)
-            self.conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            if repeatable:
+                self.conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         else:
             self.conn = sqlite3.connect(os.getenv("SQLITE_PATH","regulations.sqlite3"), timeout=60)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA foreign_keys=ON")
+            self.conn.create_function("casefold", 1, str.casefold, deterministic=True)
 
     def run(self, sql, args=()):
         return self.conn.execute(sql.replace("?", "%s") if self.pg else sql, args)
@@ -60,8 +65,8 @@ class Store:
 
 
 @contextmanager
-def transaction(write=False):
-    db = Store()
+def transaction(write=False, repeatable=True):
+    db = Store(repeatable)
     try:
         if write and not db.pg:
             db.run("BEGIN IMMEDIATE")

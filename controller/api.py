@@ -1,50 +1,39 @@
 import base64
-import binascii
 import io
 import json
 import logging
 import os
 import re
 import secrets
-import sqlite3
 import sys
 import time
-import zipfile
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs
-from xml.etree.ElementTree import ParseError
 
+from controller import jobs
+from controller.errors import Error, require, field, error_details
 from controller.auth import password, verify
 from controller.query import PROTECTED, ignore_words
-from controller.language import conversation_text, deadline_matches, deadline_options, PERSONAL, has_work_context, plain_answer
-from neural.search import stems
+from controller.language import plain_answer
 from neural.api import infer
-from controller.service import ask, decide, escalate, message, normalized, resolve_choice, save_ticket, source, ticket_view
+from controller.clusters import aliases_by_faq, similar_questions
+from controller.service import escalate, message, normalized, save_ticket, source, ticket_view
 from knowledge.store import digest, index, invalidate, key, transaction
 
 ROOT = Path(__file__).resolve().parent.parent
 logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(levelname)s %(message)s")
 
 
-class Error(Exception):
-    def __init__(self, code, msg):
-        self.code, self.msg = code, msg
-
-
-def require(value, msg="Некорректные данные.", code=400):
-    if not value:
-        raise Error(code,msg)
-
-
-def field(data,k,limit=4000):
-    s=data.get(k)
-    require(isinstance(s,str) and 0 < len(s.strip()) <= limit, "Проверьте поле «"+k+"».")
-    return s.strip()
-
-
 def role(user,*allowed):
     require(user["role"] in allowed,"Недостаточно прав.",403)
+
+
+def authenticate(db,token):
+    u=db.one("""SELECT u.id,u.role,u.login FROM tokens t JOIN users u ON u.id=t.uid
+                WHERE t.id=? AND expires>? AND active=1""",(digest(token),int(time.time())))
+    require(u,"Войдите в систему.",401)
+    return u
 
 
 def dispatch(db,method,path,data,token,query):
@@ -57,9 +46,7 @@ def dispatch(db,method,path,data,token,query):
         db.run("INSERT INTO tokens VALUES (?,?,?)",(digest(tok),u["id"],int(time.time())+28800))
         db.log(u["id"],"login",u["id"])
         return dict(token=tok,role=u["role"],login=u["login"])
-    u=db.one("""SELECT u.id,u.role,u.login FROM tokens t JOIN users u ON u.id=t.uid
-                WHERE t.id=? AND expires>? AND active=1""",(digest(token),int(time.time())))
-    require(u,"Войдите в систему.",401)
+    u=authenticate(db,token)
     uid=u["id"]
     route,_,obj=path.partition("/")
     if method!="GET" and (obj or route not in ("tickets","users","faq","documents")):
@@ -74,6 +61,7 @@ def dispatch(db,method,path,data,token,query):
             word=field(data,"word",64).casefold().replace("ё","е")
             require(re.fullmatch(r"[a-zа-я]+",word),"Введите одно слово.")
             require(word not in PROTECTED,"Это слово задаёт смысл условия или вопроса.")
+            invalidate(db)
             if method=="POST":
                 db.run("INSERT INTO ignore_words VALUES (?) ON CONFLICT(word) DO NOTHING",(word,))
             else:
@@ -114,17 +102,16 @@ def dispatch(db,method,path,data,token,query):
         return db.rows("SELECT * FROM audit WHERE ts>=? ORDER BY ts DESC LIMIT 500",
                        (int(time.time())-86400*int(os.getenv("AUDIT_DAYS","90")),))
     if route=="tickets":
-        if not obj and method=="POST":
-            role(u,"employee")
-            t=ask(db,uid,field(data,"question",1500))
-            if t["id"]:
-                db.log(uid,"create ticket",t["id"])
-            return t
         role(u,"employee","support")
         if not obj and method=="GET":
             sql="SELECT id,question,state,rating,updated FROM tickets"
             return db.rows(sql+(" WHERE uid=?" if u["role"]=="employee" else "")+" ORDER BY updated DESC",
                            (uid,) if u["role"]=="employee" else ())
+        if method=="GET" and obj.endswith("/similar"):
+            role(u,"support")
+            ticket=db.one("SELECT question FROM tickets WHERE id=?",(obj.split("/")[0],))
+            require(ticket,"Обращение не найдено.",404)
+            return similar_questions(ticket["question"],pending_candidates(db,obj.split("/")[0]))
         t=db.one("SELECT * FROM tickets WHERE id=?"+(" FOR UPDATE" if db.pg and method!="GET" else ""),(obj,))
         require(t and (t["uid"]==uid or u["role"]=="support"),"Обращение не найдено.",404)
         t=ticket_view(t)
@@ -142,74 +129,6 @@ def dispatch(db,method,path,data,token,query):
                 t["rating"]="yes"
                 db.run("UPDATE tickets SET rating=? WHERE id=?",("yes",obj))
                 return t
-            if action=="reply":
-                role(u,"employee")
-                require(t["state"] in ("clarify","pending","reviewed","answered"),"Обращение уже обработано.",409)
-                choice=data.get("choice")
-                opts={c["id"]:c["label"] for c in t["choices"]}
-                require(not choice or choice in opts)
-                q=opts[choice] if choice else field(data,"text",1000)
-                clean,smalltalk=conversation_text(q)
-                if not choice and (smalltalk or PERSONAL.search(clean) and not has_work_context(clean)):
-                    t["notice"]=smalltalk or "Здесь обсуждаем рабочие регламенты. Уточните вопрос по текущему обращению."
-                    return t
-                choice=choice or resolve_choice(q,t["choices"])
-                previous=next((m for m in reversed(t["messages"]) if "search_query" in m),{})
-                search=previous.get("search_query",t["question"])
-                scope=previous.get("scope")
-                section=previous.get("section")
-                selected=None
-                branch=None
-                if not choice and t["state"] in ("answered","reviewed"):
-                    # Treat a new full question independently. A short follow-up about an
-                    # estimate can reuse the *current* version of the previous source.
-                    search=re.sub(r"^а\s+","",clean,flags=re.I)
-                    scope=None
-                    section=None
-                    last=next((m["source"] for m in reversed(t["messages"]) if m.get("source")),None)
-                    live=db.one("SELECT quote FROM parts WHERE id=?",(last["id"],)) if last else None
-                    options=deadline_options(live["quote"]) if live else []
-                    matches=deadline_matches(search,options) if options else []
-                    if len(matches)==1 and re.fullmatch(r"(?:для )?[а-яё -]{2,45}[?!.]*",search,re.I):
-                        label=options[matches[0]][0]
-                        if stems(search)<=stems(label):
-                            search="Срок для "+label
-                            scope,selected,branch=last["doc"],last["id"],matches[0]
-                elif choice and choice.startswith("section:"):
-                    target=db.one("SELECT doc,heading FROM parts WHERE id=?",(choice[8:],))
-                    require(target,"Раздел изменился. Откройте новый поиск.",409)
-                    section,scope=target["heading"],target["doc"]
-                elif choice and choice.startswith("part:"):
-                    selected=choice[5:]
-                elif choice and choice.startswith("branch:"):
-                    _,selected,position=choice.split(":")
-                    branch=int(position)
-                elif choice:
-                    scope=choice
-                    section=None
-                elif re.match(r"^(кто|как|сколько|каков|когда|можно|каки|како|где|почему)",clean,re.I):
-                    search=clean
-                else:
-                    search=search+" "+clean
-                if t["state"]=="pending":
-                    t["messages"].append(message("user",q))
-                    return save_ticket(db,t,*escalate())
-                outcome=decide(db,search,scope,selected,branch,section)
-                if outcome[0] in ("off_topic","info"):
-                    t["notice"]=outcome[1]["text"]
-                    return t
-                if t["state"] in ("reviewed","answered"):
-                    t["rating"]=""
-                t["messages"].append(dict(message("user",q),search_query=search,scope=scope,section=section))
-                turns=0
-                for item in reversed(t["messages"]):
-                    if item.get("source"):
-                        break
-                    if item["role"]=="user":
-                        turns+=1
-                if outcome[0]=="clarify" and turns>=4:
-                    outcome=escalate()
-                return save_ticket(db,t,*outcome)
             if action=="approve":
                 role(u,"support")
                 require(t["state"] in ("answered","pending"),"Обращение уже обработано.",409)
@@ -220,13 +139,29 @@ def dispatch(db,method,path,data,token,query):
                 if normalized(answer)==normalized(p["quote"]):
                     answer=plain_answer(fq,p["quote"])
                     require(answer,"Сформулируйте короткий ответ своими словами. Цитата будет приложена автоматически.")
-                store_faq(db,fq,answer,p)
+                related=data.get("related",[])
+                require(isinstance(related,list) and len(related)<=12 and all(isinstance(x,str) for x in related))
+                aliases=question_aliases(data)
+                if related:
+                    eligible={c["id"] for c in pending_candidates(db,obj)}
+                    require(set(related)<=eligible,"Состав группы изменился. Обновите обращение.",409)
+                    for tid in sorted(set(related)):
+                        other=db.one("SELECT * FROM tickets WHERE id=?" + (" FOR UPDATE" if db.pg else ""),(tid,))
+                        require(other and other["state"]=="pending","Обращение уже обработано.",409)
+                        aliases.append(other["question"])
+                        save_ticket(db,ticket_view(other),"reviewed",message("support",answer,source(p),"Подтверждено службой качества"),[])
+                store_faq(db,fq,answer,p,aliases=aliases)
                 return save_ticket(db,t,"reviewed",message("support",answer,source(p),"Подтверждено службой качества"),[])
     if route=="parts" and method=="GET":
         return getpart(db,obj)
+    if path=="catalog" and method=="GET":
+        role(u,"support","employee")
+        return catalog(db,query,False)
     if route=="documents":
         role(u,"support")
         if not obj and method=="GET":
+            if query:
+                return catalog(db,query,True)
             return db.rows("SELECT id,name,meta,tags,summary,status FROM docs ORDER BY name")
         if not obj and method=="POST":
             name=Path(field(data,"name",240)).name
@@ -261,17 +196,21 @@ def dispatch(db,method,path,data,token,query):
     if route=="faq":
         role(u,"support")
         if method=="GET" and not obj:
-            return db.rows("SELECT f.*,d.name,p.ref FROM faq f JOIN docs d ON f.doc=d.id JOIN parts p ON f.part=p.id ORDER BY question")
+            groups=aliases_by_faq(db)
+            rows=db.rows("SELECT f.*,d.name,p.ref FROM faq f JOIN docs d ON f.doc=d.id JOIN parts p ON f.part=p.id ORDER BY question")
+            return [dict(r,aliases=groups[r["id"]]) for r in rows]
         if method=="POST" and not obj or method=="PATCH" and obj:
             p=getpart(db,field(data,"part"))
+            aliases=question_aliases(data) if "aliases" in data or not obj else aliases_by_faq(db)[obj]
             if obj:
                 require(db.run("DELETE FROM faq WHERE id=?",(obj,)).rowcount,"Запись не найдена.",404)
             fid=store_faq(db,field(data,"question",2000),field(data,"answer",20000),p,obj or None,
-                      data.get("quality","Подтверждено службой качества"))
+                      data.get("quality","Подтверждено службой качества"),aliases)
             db.log(uid,"save faq",fid)
             return {}
         if method=="DELETE" and obj:
             db.run("DELETE FROM faq WHERE id=?",(obj,))
+            invalidate(db)
             return {}
     raise Error(404,"Маршрут не найден.")
 
@@ -288,10 +227,77 @@ def metadata(data):
     return {k:str(m.get(k,""))[:500] for k in ("type","topic","kind","ocr")}
 
 
-def store_faq(db,q,a,p,fid=None,quality="Подтверждено службой качества"):
+def pending_candidates(db, current):
+    rows=db.rows("SELECT id,question,messages FROM tickets WHERE state='pending' AND id<>? ORDER BY updated DESC",(current,))
+    candidates=[]
+    for row in rows:
+        turns=[m for m in json.loads(row["messages"]) if m["role"]=="user"]
+        if len(turns)==1 and not turns[0].get("scope"):
+            candidates.append({"id":row["id"],"question":row["question"]})
+    return candidates
+
+
+def question_aliases(data):
+    aliases=data.get("aliases",[])
+    require(isinstance(aliases,list) and len(aliases)<=60 and
+            all(isinstance(x,str) and 0<len(x.strip())<=2000 and normalized(x) for x in aliases),
+            "Укажите до 60 дополнительных формулировок длиной до 2000 символов.")
+    return list(aliases)
+
+
+def catalog(db,query,details):
+    offset=int(query.get("offset","0"))
+    require(0<=offset<=2**31-1)
+    term=query.get("q","").strip().casefold().replace("ё","е")
+    require(len(term)<=240)
+    fold="lower" if db.pg else "casefold"
+    column="name || ' ' || tags" if details else "name"
+    pattern=term.replace("!","!!").replace("%","!%").replace("_","!_")
+    fields="id,name,meta,tags,summary,status" if details else "id,name"
+    sql=f"SELECT {fields} FROM docs WHERE replace({fold}({column}),'ё','е') LIKE ? ESCAPE '!'"
+    if not details:
+        sql+=" AND status='indexed'"
+    rows=db.rows(sql+" ORDER BY name,id LIMIT 9 OFFSET ?",("%"+pattern+"%",offset))
+    return {"items":rows[:8],"more":len(rows)>8}
+
+
+def store_faq(db,q,a,p,fid=None,quality="Подтверждено службой качества",aliases=()):
     fid=fid or key()
     db.run("INSERT INTO faq VALUES (?,?,?,?,?,?)",(fid,normalized(q),a,p["doc"],p["id"],str(quality)[:100]))
+    for phrase in dict.fromkeys(normalized(x) for x in (q,*aliases)):
+        require(phrase,"Введите вопрос.")
+        db.run("INSERT INTO faq_phrases VALUES (?,?)",(phrase,fid))
+    invalidate(db)
     return fid
+
+
+def search_request(method, path, data, token, synchronous):
+    if synchronous:
+        if path.startswith("tickets/"):
+            data = {"ticket": path.split("/",1)[1], "choice": data.get("choice"), "text": data.get("text")}
+        else:
+            data = {"question": data.get("question"), "doc": data.get("doc")}
+        path = "searches"
+    obj = path.partition("/")[2]
+    with transaction(method!="GET", repeatable=False) as db:
+        if method != "GET":
+            jobs.lock_queue(db)
+        user = authenticate(db,token)
+        role(user,"employee")
+        state = jobs.access(db,user["id"],method,obj,data,synchronous)
+    if state["state"] in ("queued","running") or method=="DELETE":
+        jobs.start()
+    if synchronous:
+        while state["state"] in ("queued","running"):
+            time.sleep(.05)
+            with transaction() as db:
+                state = jobs.access(db,user["id"],"GET",state["id"],{})
+            if state["state"]=="queued":
+                jobs.start()
+        if state["state"] != "done":
+            raise Error(state.get("code",409),state.get("error","Поиск отменён."))
+        return state["ticket"]
+    return state
 
 
 def app(env,start):
@@ -311,19 +317,20 @@ def app(env,start):
             require(0<=length<=12_100_000,"Слишком большой запрос.",413)
             data=json.loads(env["wsgi.input"].read(length)) if length else {}
             require(isinstance(data,dict))
-            with transaction(method!="GET") as db:
-                result=dispatch(db,method,path[5:],data,env.get("HTTP_AUTHORIZATION","").removeprefix("Bearer "),{})
+            route=path[5:]
+            token=env.get("HTTP_AUTHORIZATION","").removeprefix("Bearer ")
+            sync=method=="POST" and (route=="tickets" or route.startswith("tickets/") and data.get("action")=="reply")
+            if route.partition("/")[0]=="searches" or sync:
+                result=search_request(method,route,data,token,sync)
+                if not sync and method=="POST":
+                    status=202
+            else:
+                query={k:v[0] for k,v in parse_qs(env.get("QUERY_STRING",""),keep_blank_values=True).items()}
+                with transaction(method!="GET") as db:
+                    result=dispatch(db,method,route,data,token,query)
             body=json.dumps(result,ensure_ascii=False).encode()
     except Exception as e:
-        if isinstance(e,Error):
-            status,msg=e.code,e.msg
-        elif isinstance(e,(ValueError,KeyError,zipfile.BadZipFile,ParseError,binascii.Error)):
-            status,msg=400,"Проверьте данные и формат файла."
-        elif isinstance(e,sqlite3.IntegrityError) or getattr(e,"sqlstate","") in ("23505","23503"):
-            status,msg=409,"Запись уже существует или источник изменился."
-        else:
-            logging.error("request_failed %s",type(e).__name__)
-            status,msg=503,"Сервис временно недоступен. Повторите запрос."
+        status,msg=error_details(e)
         body=json.dumps({"error":msg},ensure_ascii=False).encode()
     start(f"{status} {HTTPStatus(status).phrase}",[("Content-Type",kind),("Content-Length",str(len(body))),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff")])
     return [body]

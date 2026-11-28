@@ -6,6 +6,21 @@ from functools import lru_cache
 
 from neural.search import CANONICAL, words
 
+
+class ClauseContext:
+    """Adjacent indexed clauses, in the original document and section."""
+
+    def __init__(self, rows):
+        self.by_position = {(p["doc"], p["ordinal"]): p for p in rows if p.get("ordinal") is not None}
+
+    def neighbors(self, passage, offsets):
+        if not passage.get("heading") or passage.get("ordinal") is None:
+            return
+        for offset in offsets:
+            neighbor = self.by_position.get((passage["doc"], passage["ordinal"] + offset))
+            if neighbor and neighbor["heading"] == passage["heading"]:
+                yield neighbor
+
 # Keep the first group of each family as its canonical retrieval term.
 FAMILIES = (
     ("подпис", "подписан", "подписыв"), ("ответств","ответствен","отвеча"),
