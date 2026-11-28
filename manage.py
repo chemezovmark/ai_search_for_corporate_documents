@@ -7,6 +7,7 @@ from wsgiref.simple_server import WSGIServer, make_server
 
 from controller.api import app
 from controller.auth import password
+from knowledge.migrations import upgrade
 from knowledge.store import SCHEMA, index, key, transaction
 
 
@@ -14,13 +15,14 @@ def init(demo=False):
     with transaction(True) as db:
         for table in SCHEMA:
             db.run("CREATE TABLE IF NOT EXISTS "+table)
-        for col,table in [("doc","parts"),("uid","tickets"),("state","tickets"),("ts","audit")]:
+        for col,table in [("doc","parts"),("uid","tickets"),("state","tickets"),("ts","audit"),("state","searches"),("faq","faq_phrases")]:
             db.run(f"CREATE INDEX IF NOT EXISTS idx_{table}_{col} ON {table}({col})")
         if not db.one("SELECT name FROM schema_steps WHERE name=?",("ignore_words_v2",)):
             from controller.query import DEFAULT_IGNORE
             for word in DEFAULT_IGNORE:
                 db.run("INSERT INTO ignore_words VALUES (?) ON CONFLICT(word) DO NOTHING",(word,))
             db.run("INSERT INTO schema_steps VALUES (?)",("ignore_words_v2",))
+        upgrade(db)
         accounts=[("admin","admin")]
         if demo:
             accounts.extend([("employee","employee"),("quality","support")])

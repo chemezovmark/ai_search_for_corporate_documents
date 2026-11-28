@@ -52,6 +52,12 @@ def clauses(name, data):
         line = raw.strip()
         if not line:
             continue
+        # A numbered cell in a flattened table is a row label. Its other
+        # cells contain searchable values, even when the number is "10.".
+        if re.match(r"^\d+[.)]?\s*\|", line):
+            result.append(dict(ref=f"абз. {i}", heading=heading, quote=line))
+            numbered = False
+            continue
         match = re.match(r"^(\d+(?:\.\d+)*)(?:\.\s*|\s+)(?=\D)", line)
         if match and "." not in match[1]:
             heading = line
