@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -20,13 +21,23 @@ class Workflow(unittest.TestCase):
                                                DATABASE_URL="",NEURAL_URL="",OLLAMA_URL="",TAG_MODEL=""))
         self.config.start()
         self.addCleanup(self.config.stop)
+        # A synchronous client can receive the committed result just before the
+        # queue supervisor exits. Finish its cleanup before removing this DB.
+        from controller import jobs
+        def finish_worker():
+            worker=jobs._runner
+            if worker:
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+        self.addCleanup(finish_worker)
         init(True)
         self.tokens={login:self.call("login","POST",dict(login=login,password="Demo-"+login+"-2026"))["token"]
                      for login in ("employee","quality","admin")}
 
     def call(self,path,method="GET",data=None,as_user=None,status=200):
         body=json.dumps(data or {}).encode()
-        env={"REQUEST_METHOD":method,"PATH_INFO":"/api/"+path,"wsgi.input":io.BytesIO(body),
+        path,_,query=path.partition("?")
+        env={"REQUEST_METHOD":method,"PATH_INFO":"/api/"+path,"QUERY_STRING":query,"wsgi.input":io.BytesIO(body),
              "CONTENT_LENGTH":str(len(body)), "HTTP_AUTHORIZATION":"Bearer "+(
                  self.tokens[as_user] if as_user else "")}
         res=[]
@@ -49,6 +60,79 @@ class Workflow(unittest.TestCase):
         t=self.call("tickets/"+t["id"],"POST",dict(action="reply",choice=chosen["id"]),"employee")
         self.assertEqual(t["state"],"answered")
         self.assertEqual(t["messages"][-1]["source"]["name"],chosen["label"])
+
+    def test_document_handoff_with_shorthand_and_stage_confirmation(self):
+        root = Path(__file__).resolve().parent.parent
+        with patch.dict(os.environ, {"SEED_DIR": str(root)}):
+            init(True)
+        for query, use_button in [
+            ("Какой сотрудник отвечает за передачу доков на след этап?", True),
+            ("Какой сотрудник отвечает за передачу документов на следующий этап?", False),
+        ]:
+            with self.subTest(query=query):
+                ticket = self.ask(query)
+                self.assertEqual(ticket["question"], query)
+                self.assertEqual(ticket["state"], "clarify")
+                preview = ticket["messages"][-1]
+                self.assertIn("SS (менеджер по продаже решений)", preview["text"])
+                self.assertIn("инициацию проекта", preview["text"])
+                choice = next(c for c in ticket["choices"] if "Запрос на инициацию" in c["label"])
+                data = {"choice": choice["id"]} if use_button else {"text": "с пресейла на инициацию проекта"}
+                result = self.call("tickets/" + ticket["id"], "POST", {"action": "reply", **data}, "employee")
+                self.assertEqual(result["state"], "answered")
+                answer = result["messages"][-1]
+                self.assertIn("Запросить РП", answer["text"])
+                self.assertIn("до начала процесса согласования", answer["text"])
+                self.assertEqual([s["ref"] for s in answer["sources"]], ["п. 1.2", "п. 1.3", "п. 1.4"])
+                for s in answer["sources"]:
+                    self.assertEqual(s["name"], "Проектная деятельность Дирекции ИБ.docx")
+                    self.assertIn(s["excerpt"], s["quote"])
+        reverse = self.ask("Кто передаёт документы с инициации на пресейл?")
+        self.assertNotIn("менеджер по продаже решений", reverse["messages"][-1]["text"].lower())
+
+    def test_handoff_choices_keep_competing_roles_and_documents_separate(self):
+        for name, role in [("Розница", "Оператор"), ("Опт", "Координатор")]:
+            self.upload(name + ".txt", "1. Регистрация\n1.1. " + role + " передаёт документы на следующий этап.")
+        ticket = self.ask("Кто передаёт доки на след. этап?")
+        self.assertEqual(ticket["state"], "clarify")
+        self.assertEqual(len(ticket["choices"]), 2)
+        choice = next(c for c in ticket["choices"] if "Опт" in c["label"])
+        result = self.call("tickets/" + ticket["id"], "POST", {"action":"reply","choice":choice["id"]}, "employee")
+        self.assertEqual(result["state"], "answered")
+        answer = result["messages"][-1]
+        self.assertIn("Координатор", answer["text"])
+        self.assertEqual([s["name"] for s in answer["sources"]], ["Опт.txt"])
+
+    def test_abbreviations_from_new_documents_and_scope(self):
+        logistics = self.upload("Отгрузка.txt", "Экспедитор подписывает транспортную накладную.")
+        for question in ["Кто подписывает трансп накладную?", "Кто подписывает трансп.накл.?"]:
+            with self.subTest(question=question):
+                ticket = self.ask(question)
+                self.assertEqual(ticket["question"], question)
+                self.assertEqual(ticket["state"], "answered")
+                self.assertEqual(ticket["messages"][-1]["text"], "Экспедитор.")
+                self.assertEqual(ticket["messages"][-1]["source"]["doc"], logistics)
+
+        calendar = self.upload("Редакция.txt", "Редактор готовит календарь.")
+        estimate = self.upload("Смета.txt", "Инженер готовит калькуляцию.")
+        question = "Привет, кто готовит кал.?"
+        ticket = self.ask(question)
+        self.assertEqual(ticket["state"], "clarify")
+        self.assertEqual({c["label"] for c in ticket["choices"]}, {"календарь", "калькуляцию"})
+        reply = self.call("tickets/" + ticket["id"], "POST", {"action":"reply","text":"калькуляцию"}, "employee")
+        self.assertEqual(reply["messages"][-1]["text"], "Инженер.")
+        self.assertEqual(reply["messages"][-1]["source"]["doc"], estimate)
+        scoped = self.call("tickets", "POST", {"doc":calendar,"question":question}, "employee")
+        self.assertEqual(scoped["messages"][-1]["text"], "Редактор.")
+        self.call("documents/" + calendar, "DELETE", as_user="quality")
+        self.assertEqual(self.ask(question)["messages"][-1]["text"], "Инженер.")
+
+    def test_abbreviation_keeps_complete_words_conditions_and_numbers(self):
+        from controller.query import corpus_shorthand
+        rows = [dict(heading="", quote="Подписывает актив. Акт готов. Транспортную накладную оформляют без оплаты.")]
+        self.assertEqual(corpus_shorthand("Кто подписывает акт.", rows), ("Кто подписывает акт.", None))
+        question = "Кто не оформляет трансп. накладную без оплаты до 15 мая?"
+        self.assertEqual(corpus_shorthand(question, rows), (question.replace("трансп.", "транспортную"), None))
 
     def test_quality_cycle_then_remove_source(self):
         q="Как оформить перенос лицензии?"
@@ -221,6 +305,131 @@ class Workflow(unittest.TestCase):
         self.assertIsNone(t["id"])
         self.assertIn("службы качества",t["messages"][-1]["text"])
         self.assertEqual(self.call("tickets",as_user="quality"),[])
+
+    def test_shared_docx_table_and_upgrade_without_reupload(self):
+        from zipfile import ZipFile
+        topic = "Технологии искусственного интеллекта в отраслях экономики"
+        raw = io.BytesIO()
+        with ZipFile(raw, "w") as z:
+            z.writestr("word/document.xml", f'''<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body><w:p><w:r><w:t>Паспорт команды</w:t></w:r></w:p><w:tbl><w:tr>
+                <w:tc><w:p><w:r><w:t>10</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>Направление</w:t></w:r></w:p></w:tc>
+                <w:tc><w:p><w:r><w:t>{topic}</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>''')
+        doc = self.call("documents","POST",dict(name="Паспорт команды.docx",
+                        file=base64.b64encode(raw.getvalue()).decode()),"quality")["id"]
+        sources = self.call("documents/"+doc,as_user="quality")["parts"]
+        self.assertEqual(self.ask(topic)["messages"][-1]["source"]["id"], sources[1]["id"])
+        with transaction(True) as db:
+            db.run("UPDATE parts SET tags='правка' WHERE id=?", (sources[0]["id"],))
+            db.run("DELETE FROM parts WHERE id=?", (sources[1]["id"],))
+            db.run("DELETE FROM schema_steps WHERE name='table_cells_v1'")
+        init(True)
+        init(True)
+        new = self.call("documents/"+doc,as_user="quality")["parts"]
+        self.assertEqual((len(new), new[0]["id"], new[0]["tags"]), (2, sources[0]["id"], "правка"))
+        result = self.ask(topic)
+        self.assertEqual(result["state"], "answered")
+        self.assertIn(topic,result["messages"][-1]["source"]["quote"])
+
+    def test_search_fifo_cancellation_and_visibility(self):
+        from controller import jobs
+        self.call("users","POST",dict(login="other",password="Demo-other-2026",role="employee"),"admin")
+        self.tokens["other"]=self.call("login","POST",dict(login="other",password="Demo-other-2026"))["token"]
+        def submit(q,owner="employee",**extra):
+            return self.call("searches","POST",dict(question=q,**extra),owner,202)
+        with patch("controller.jobs.start"):
+            first=submit("Как оформить договор?")
+            active=jobs.claim()
+            self.assertEqual(active["id"], first["id"])
+            second=submit("Кто подписывает договор?", "other",request_id="1"*32)
+            third=submit("Когда подписать договор?")
+            self.assertEqual((second["position"],third["position"]), (1,2))
+            self.assertEqual(submit("Кто подписывает договор?", "other",request_id="1"*32),second)
+            self.call("searches/"+second["id"],as_user="employee",status=404)
+            self.call("searches/"+second["id"],"DELETE",as_user="employee",status=404)
+            self.call("searches/"+second["id"],"DELETE",as_user="other")
+            self.assertEqual(self.call("searches/"+third["id"],as_user="employee")["position"],1)
+            # Cancellation even after the answer is calculated must win before publication.
+            from controller.service import draft_question
+            def cancel_during_compute(*args):
+                result=draft_question(*args)
+                self.call("searches/"+first["id"],"DELETE",as_user="employee")
+                return result
+            with patch("controller.jobs.draft_question",side_effect=cancel_during_compute):
+                jobs.perform(active["id"],active["attempt"])
+            self.assertEqual(self.call("tickets",as_user="employee"),[])
+            last=jobs.claim()
+            self.assertEqual(last["id"],third["id"])
+            jobs.perform(last["id"],last["attempt"])
+            done=self.call("searches/"+last["id"],"DELETE",as_user="employee")
+            self.assertEqual(done["state"],"done")
+            self.assertEqual(len(self.call("tickets",as_user="employee")),1)
+            self.assertEqual(self.call("tickets",as_user="other"),[])
+
+    def test_expired_worker_cannot_publish_twice(self):
+        from controller import jobs
+        with patch("controller.jobs.start"):
+            first=self.call("searches","POST",dict(question="Кто подписывает договор?"),"employee",202)
+            expired=jobs.claim()
+            with transaction(True) as db:
+                db.run("UPDATE searches SET touched=0 WHERE id=?", (first["id"],))
+            owner=jobs.claim()
+            self.assertNotEqual(expired["attempt"],owner["attempt"])
+            jobs.perform(first["id"],expired["attempt"])
+            self.assertEqual(self.call("tickets",as_user="employee"),[])
+            jobs.perform(first["id"],owner["attempt"])
+            self.assertEqual(len(self.call("tickets",as_user="employee")),1)
+
+    def test_async_search_result_and_cancelled_followup(self):
+        q="Кто подписывает акт?"
+        self.upload("Подписание.txt","Директор подписывает акт.")
+        job=self.call("searches","POST",dict(question=q),"employee",202)
+        deadline=time.monotonic()+10
+        while job["state"] in ("queued","running") and time.monotonic()<deadline:
+            time.sleep(.05)
+            job=self.call("searches/"+job["id"],as_user="employee")
+        self.assertEqual(job["state"],"done",job)
+        t=job["ticket"]
+        self.assertEqual(t["messages"][-1]["text"],"Директор.")
+        with patch("controller.jobs.start"):
+            follow=self.call("searches","POST",dict(ticket=t["id"],text="Когда подписывают акт?"),"employee",202)
+            self.call("searches/"+follow["id"],"DELETE",as_user="employee")
+        self.assertEqual(self.call("tickets/"+t["id"],as_user="employee"),t)
+
+    def test_review_group_and_alias_lifecycle(self):
+        q1="Кто подписывает заявку на транспорт?"
+        q2="Кто подписывает транспортную заявку?"
+        first, second = self.ask(q1), self.ask(q2)
+        doc=self.upload("Транспорт.txt","Диспетчер проверяет заявки на транспорт.")
+        part=self.call("documents/"+doc,as_user="quality")["parts"][0]["id"]
+        similar=self.call("tickets/"+first["id"]+"/similar",as_user="quality")
+        self.assertIn(second["id"],[t["id"] for t in similar])
+        alias="К кому обратиться за подписью?"
+        self.call("tickets/"+first["id"],"POST",dict(action="approve",question=q1,answer="К диспетчеру.",
+                  part=part,aliases=[alias],related=[second["id"]]),"quality")
+        self.assertEqual(self.call("tickets/"+second["id"],as_user="employee")["state"],"reviewed")
+        entry,=self.call("faq",as_user="quality")
+        self.assertEqual(len(entry["aliases"]),2)
+        for q in (alias,q1,q2):
+            self.assertEqual(self.ask(q)["messages"][-1]["text"],"К диспетчеру.")
+        self.call("faq","POST",dict(question=alias,answer="Другой ответ.",part=part),"quality",409)
+        self.call("faq/"+entry["id"],"PATCH",dict(question=q1,answer="Обратитесь к диспетчеру.",part=part),"quality")
+        self.assertEqual(self.ask(alias)["messages"][-1]["text"],"Обратитесь к диспетчеру.")
+        self.call("documents/"+doc,"DELETE",as_user="quality")
+        self.assertNotEqual(self.ask(alias)["state"],"reviewed")
+
+    def test_document_suggestions_and_scope(self):
+        for i in range(10):
+            self.upload(f"Раздел {i}.txt","Диспетчер подписывает акт.")
+        self.assertEqual(len(self.call("catalog",as_user="employee")["items"]),8)
+        self.assertTrue(self.call("documents?q=РАЗДЕЛ",as_user="quality")["more"])
+        self.assertEqual(len(self.call("documents?offset=8",as_user="quality")["items"]),2)
+        self.assertFalse(self.call("catalog?q=%25",as_user="employee")["items"])
+        suggestion,=self.call("catalog?q=РАЗДЕЛ+9",as_user="employee")["items"]
+        self.assertEqual(set(suggestion),{"id","name"})
+        t=self.call("tickets","POST",dict(question="Кто подписывает акт?",doc=suggestion["id"]),"employee")
+        self.assertEqual(t["messages"][-1]["source"]["doc"],suggestion["id"])
 
     def test_supplied_regulations(self):
         root=Path(__file__).resolve().parent.parent

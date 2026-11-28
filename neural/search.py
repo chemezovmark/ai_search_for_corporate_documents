@@ -5,6 +5,7 @@ import re
 from functools import lru_cache
 from collections import Counter
 from difflib import SequenceMatcher
+from neural.model_io import model_json
 from urllib.request import Request, urlopen
 
 STOP = set("и в во на кто как что это для по из от у к с со за при какой какая какое какие ли мне я чем мой где когда можно нужно должен должна делает делает ли бы быть чём если после до или а об о под над надо сколько".split())
@@ -45,8 +46,7 @@ def vector(s):
     req = Request(url.rstrip("/") + "/api/embed", json.dumps({
         "model": os.environ["EMBED_MODEL"], "input": s[:6000]}).encode(),
         {"Content-Type": "application/json"})
-    with urlopen(req, timeout=40) as response:
-        return json.load(response)["embeddings"][0]
+    return model_json(req, 40, urlopen)["embeddings"][0]
 
 
 def annotate(parts):
